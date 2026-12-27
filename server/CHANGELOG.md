@@ -34,6 +34,11 @@ model pulled into Ollama says so.
 - Web app dependencies: React 19.3, React Router 8.5.3, Vite 8.4, Kumo 2.19
   and TypeScript 7.
 
+### Fixed
+
+- Eluvix `_decide_approval` now reads nested `body["approval"]["status"]`
+  before falling back to top-level `body["status"]`.
+
 ### Security
 
 - filelock is 4.3.0, which fixes its lock-sharing and lock-recovery
