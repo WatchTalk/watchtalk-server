@@ -592,3 +592,52 @@ def test_ws_rejects_profile_token_mismatch(tmp_path):
     with pytest.raises(WebSocketDisconnect):
         with client2.websocket_connect("/ws", headers={"Authorization": f"Bearer {JOSH}"}):
             pass
+
+
+async def test_ws_approval_reject_extracts_nested_status(tmp_path):
+    """Brain /decide returns nested {'approval': {'id': ..., 'status': 'rejected'}}."""
+    mock = MockEluvix()
+
+    async def fake_decide_approval(bearer_token, approval_id, decision):
+        mock.decisions.append((bearer_token, approval_id, decision))
+        return 200, {"approval": {"id": approval_id, "status": "rejected"}}
+
+    mock.decide_approval = fake_decide_approval  # type: ignore[assignment]
+    _, app = make_app(tmp_path, mock)
+    with ThreadedServer(app) as server:
+        headers = {"Authorization": f"Bearer {JOSH}"}
+        async with connect(
+            f"ws://127.0.0.1:{server.port}/ws", additional_headers=headers, compression=None
+        ) as ws:
+            await ws.send(json.dumps(start_message(
+                options={"transcripts": True, "tier": "eluvix/fast-local", "audio_codecs": ["pcm_s16le"]}
+            )))
+            seen: list[dict] = []
+
+            async def collect_until(predicate, timeout=15):
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    message = await asyncio.wait_for(ws.recv(), deadline - time.monotonic())
+                    if isinstance(message, str):
+                        frame = json.loads(message)
+                        seen.append(frame)
+                        if predicate(frame):
+                            return frame
+                raise AssertionError(f"not seen; got {[f['type'] for f in seen]}")
+
+            await collect_until(lambda f: f["type"] == "session.ready")
+            await collect_until(lambda f: f["type"] == "complications.update")
+            seen.clear()
+            await ws.send(json.dumps({
+                "type": "approval.decide", "protocol_version": 1,
+                "approval_id": "appr-2", "decision": "rejected",
+            }))
+            result = await collect_until(lambda f: f["type"] == "approval.result")
+            assert result["ok"] is True
+            assert result["decision"] == "rejected"
+            assert result["status"] == "rejected"
+            assert mock.decisions == [(JOSH, "appr-2", "rejected")]
+            await collect_until(lambda f: f["type"] == "complications.update")
+            await ws.send(json.dumps({
+                "type": "session.end", "protocol_version": 1, "reason": "user_hangup",
+            }))
