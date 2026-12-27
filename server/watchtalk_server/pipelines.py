@@ -38,9 +38,18 @@ if TYPE_CHECKING:
 # Provider service classes by profile section and `service` name. Adding a
 # provider Pipecat supports is one entry here plus its pipecat-ai extra.
 SERVICES: dict[str, dict[str, str]] = {
-    "stt": {"whisper-mlx": "watchtalk_server.stt:WhisperMLXSTT"},
-    "llm": {"ollama": "pipecat.services.ollama.llm:OLLamaLLMService"},
-    "tts": {"kokoro": "pipecat.services.kokoro.tts:KokoroTTSService"},
+    "stt": {
+        "whisper-mlx": "watchtalk_server.stt:WhisperMLXSTT",
+        "eluvix-router": "watchtalk_server.eluvix:EluvixRouterSTTService",
+    },
+    "llm": {
+        "ollama": "pipecat.services.ollama.llm:OLLamaLLMService",
+        "eluvix-brain": "watchtalk_server.eluvix:EluvixBrainLLMService",
+    },
+    "tts": {
+        "kokoro": "pipecat.services.kokoro.tts:KokoroTTSService",
+        "eluvix-router": "watchtalk_server.eluvix:EluvixRouterTTSService",
+    },
 }
 
 GREETING_INSTRUCTION = "Greet the user in one short sentence."
@@ -121,6 +130,8 @@ def build_pipeline(
     opening: Opening | None = None,
     cue_clip: "CueClip | None" = None,
     call_log: Any = None,
+    eluvix_client: Any = None,
+    eluvix_session: Any = None,
 ) -> BuiltPipeline:
     """`voice` is an offered voice id (section 8.3), else the profile's default voice.
 
@@ -139,17 +150,45 @@ def build_pipeline(
     greet = profile.greeting if greet is None else greet
     if profile.kind == "pipeline":
         return _cascade(
-            profile, transport, env, voice, greet, traces, tool_settings, recorder, opening, cue_clip, call_log
+            profile, transport, env, voice, greet, traces, tool_settings, recorder, opening, cue_clip, call_log,
+            eluvix_client, eluvix_session,
         )
     return _fake(transport, voice, acknowledgment_pieces(profile))
 
 
-def tts_service(profile: Profile, env: Mapping[str, str], voice: str | None = None):
-    """The profile's TTS service on its own, speaking in `voice` (voice samples, section 6.12)."""
+def tts_service(
+    profile: Profile, env: Mapping[str, str], voice: str | None = None, eluvix_client: Any = None,
+    eluvix_session: Any = None,
+):
+    """The profile's TTS service on its own, speaking in `voice` (voice samples, section 6.12).
+
+    With an Eluvix client, the Router service gets its URL, key, CA bundle
+    and transport from it; without one it reads the ``ELUVIX_*`` environment,
+    so standalone samples and the acknowledgment still work.
+    """
     voice = profile.choose_voice(voice)
-    tts = _service("tts", profile, env, **({"voice": voice} if voice else {}))
+    if profile.section("tts").get("service") == "eluvix-router" and eluvix_client is not None:
+        cls = _service_class("tts", profile)
+        merged = {**profile.section("tts").get("settings", {}), **({"voice": voice} if voice else {})}
+        tts = cls(
+            base_url=eluvix_client.router_url,
+            api_key=_router_key(eluvix_client, eluvix_session),
+            tenant_id=eluvix_session.principal.tenant_id if eluvix_session else None,
+            ca_cert=eluvix_client.ca_cert,
+            transport=eluvix_client.transport,
+            settings=cls.Settings(**merged),
+        )
+    else:
+        tts = _service("tts", profile, env, **({"voice": voice} if voice else {}))
     tts.add_text_transformer(spoken_domains)
     return tts
+
+
+def _router_key(eluvix_client: Any, eluvix_session: Any) -> str | None:
+    """The tenant's Router key when the Brain issued one, else the gateway's."""
+    if eluvix_session is not None and eluvix_session.principal.router_api_key:
+        return eluvix_session.principal.router_api_key
+    return eluvix_client.router_api_key
 
 
 # A period between a name and two or more letters, as in "bluequokka.si" or "yahoo.co.uk".
@@ -173,18 +212,43 @@ def voice_frames(voice: str, preview: bool) -> list[Frame]:
 
 def _cascade(
     profile, transport, env, voice, greet, traces=None, tool_settings=None, recorder=None, opening=None, cue_clip=None,
-    call_log=None,
+    call_log=None, eluvix_client=None, eluvix_session=None,
 ) -> BuiltPipeline:
     from pipecat.audio.vad.silero import SileroVADAnalyzer
     from pipecat.processors.aggregators.llm_context import LLMContext
     from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 
-    stt = _service("stt", profile, env)
+    if profile.section("stt").get("service") == "eluvix-router" and eluvix_client is not None:
+        cls = _service_class("stt", profile)
+        stt = cls(
+            base_url=eluvix_client.router_url,
+            api_key=_router_key(eluvix_client, eluvix_session),
+            tenant_id=eluvix_session.principal.tenant_id if eluvix_session else None,
+            ca_cert=eluvix_client.ca_cert,
+            transport=eluvix_client.transport,
+            settings=cls.Settings(**profile.section("stt").get("settings", {})),
+        )
+    else:
+        stt = _service("stt", profile, env)
     if profile.section("llm").get("service") == AGENT_SERVICE:
         llm = agent_service(profile, traces, tool_settings, cue_clip, opening.check_in if opening else None, call_log)
+    elif profile.section("llm").get("service") == "eluvix-brain":
+        if eluvix_client is None or eluvix_session is None:
+            raise ConfigError(
+                f"Profile {profile.name}: eluvix-brain needs ELUVIX_BRAIN_URL and a paired Watch token"
+            )
+        cls = _service_class("llm", profile)
+        from watchtalk_server.tracing import NO_TRACES
+
+        llm = cls(
+            eluvix_client=eluvix_client,
+            session_ctx=eluvix_session,
+            traces=traces or NO_TRACES,
+            call_log=call_log,
+        )
     else:
         llm = _service("llm", profile, env, system_instruction=profile.system_prompt)
-    tts = tts_service(profile, env, voice)
+    tts = tts_service(profile, env, voice, eluvix_client, eluvix_session)
     context = LLMContext()
     user, assistant = LLMContextAggregatorPair(context, user_params=user_params(SileroVADAnalyzer(), tool_settings))
     # The recorder sees the uplink before STT, and the VAD's start and stop as they are broadcast upstream;

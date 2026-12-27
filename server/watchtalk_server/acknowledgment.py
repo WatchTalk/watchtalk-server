@@ -23,6 +23,7 @@ import asyncio
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from loguru import logger
 from pipecat.frames.frames import DataFrame, Frame, TTSAudioRawFrame, TTSStartedFrame, TTSStoppedFrame
@@ -97,10 +98,12 @@ class Acknowledgments:
         env: Mapping[str, str] | None = None,
         speak: Speak | None = None,
         cue_lines: Sequence[str] = (),
+        eluvix_client: Any = None,
     ):
         self._profile = profile
         self._env = os.environ if env is None else env
-        self._speak = speak or _speak
+        self._eluvix_client = eluvix_client
+        self._speak = speak
         self._started = False
         self._phrase: str | None = None
         self._phrase_on = False
@@ -207,7 +210,15 @@ class Acknowledgments:
         while (job := self._next()) is not None:
             cue, line, voice = job
             try:
-                pcm = await self._speak(self._profile, self._env, voice, line)
+                if self._speak is not None:
+                    pcm = await self._speak(self._profile, self._env, voice, line)
+                else:
+                    if self._eluvix_client is None:
+                        pcm = await _speak(self._profile, self._env, voice, line)
+                    else:
+                        pcm = await _speak(
+                            self._profile, self._env, voice, line, self._eluvix_client
+                        )
             except Exception as e:
                 # Section 8.4: never the phrase, which the owner typed.
                 logger.warning(f"{'Tool cue' if cue else 'Acknowledgment'} not synthesized ({type(e).__name__})")
@@ -238,11 +249,13 @@ def _phrase(settings: ToolSettings) -> str:
     return settings.acknowledgment_phrase or DEFAULT_ACKNOWLEDGMENT
 
 
-async def _speak(profile: Profile, env: Mapping[str, str], voice: str | None, phrase: str) -> bytes:
+async def _speak(
+    profile: Profile, env: Mapping[str, str], voice: str | None, phrase: str, eluvix_client: Any = None
+) -> bytes:
     if profile.kind == "fake":
         from watchtalk_server.fake import VOICE_PITCH, reply_tone
 
         return reply_tone(FAKE_SECONDS, pitch=VOICE_PITCH.get(voice or "", VOICE_PITCH["low"]))
     from watchtalk_server.samples import speak_line
 
-    return await speak_line(profile, env, voice, phrase)
+    return await speak_line(profile, env, voice, phrase, eluvix_client)

@@ -78,6 +78,9 @@ class WireSession:
         check_ins: "CheckIns | None" = None,
         openings: Openings | None = None,
         call_threads: "CallThreads | None" = None,
+        eluvix_client: Any = None,
+        eluvix_principal: Any = None,
+        bearer_token: str | None = None,
     ):
         self.websocket = websocket
         self.profile = settings.profile
@@ -154,6 +157,12 @@ class WireSession:
         # a Watch call's words and steps go into a chat thread.
         self._call_threads = call_threads
         self.call_log: "CallLog | None" = None
+        # Phase 8: a Brain-verified tenant, when this connection paired.
+        self._eluvix_client = eluvix_client
+        self._eluvix_principal = eluvix_principal
+        self._bearer_token = bearer_token
+        self._eluvix_session: Any = None
+        self.tier: str | None = None
 
     @property
     def closed(self) -> bool:
@@ -177,7 +186,8 @@ class WireSession:
             self._set_codec(protocol.choose_codec(start.codecs, self._codec_preference))
             self.transcripts = start.transcripts and self.profile.allow_transcripts
             self._choose_start_voice(start.voice)
-            ring = self._answer_ring(start.call_id)
+            self.tier = start.tier
+            ring = self._answer_ring(start.call_id) if self._eluvix_principal is None else None
             self.answers_ring = bool(ring)
             self.metrics.origin = "ring" if self.answers_ring else "watch"
             self._choose_opening(ring, start.voicemail_id, start.call_id)
@@ -246,7 +256,7 @@ class WireSession:
                 self._opening_key = ring_key(call_id) if call_id else None
                 self._attach_check_in(getattr(ring, "check_in", None))
             return
-        if voicemail_id is None or self._voicemails is None:
+        if voicemail_id is None or self._voicemails is None or self._eluvix_principal is not None:
             return
         voicemail = self._voicemails.get(voicemail_id)
         if voicemail is None:
@@ -262,6 +272,8 @@ class WireSession:
     async def _open_call_log(self, ring: Any):
         """a Watch call writes to its chat thread: the one "Call me" rang from, the voicemail's it calls
         back about, or a new one. Test client and benchmark sessions write none."""
+        if self._eluvix_principal is not None:
+            return  # tenant turns stay in the Brain, never the single-user chat thread
         if self._call_threads is None or self.metrics.client.get("platform") != "watchOS":
             return
         thread_id = getattr(ring, "thread_id", None)
@@ -309,9 +321,19 @@ class WireSession:
             self.watch_played_opening or (self._openings is not None and self._openings.has(self._opening_key))
         )
         self._recorder = await self._start_recording()
+        if self._eluvix_principal is not None and self._bearer_token:
+            from watchtalk_server.eluvix import EluvixSessionContext
+
+            self._eluvix_session = EluvixSessionContext(
+                bearer_token=self._bearer_token,
+                principal=self._eluvix_principal,
+                tier=self.tier,
+                send_control=lambda msg: self._send([msg]),
+            )
         built = build_pipeline(
             self.profile, self._transport, os.environ, self.voice, traces, snapshot, greet and not prepared,
             recorder=self._recorder, opening=self.opening, cue_clip=self._cue_clip, call_log=self.call_log,
+            eluvix_client=self._eluvix_client, eluvix_session=self._eluvix_session,
         )
         # Section 8.4: Pipecat's service metrics feed the latency
         # observer, which names each part of a reply's wait.
@@ -411,6 +433,8 @@ class WireSession:
 
         Test client and benchmark sessions never use up a recording.
         """
+        if self._eluvix_principal is not None:
+            return None  # no single-user segment recording of tenant calls
         if self._recordings is None or self._tool_settings is None:
             return None
         if self.profile.kind != "pipeline" or self.metrics.client.get("platform") != "watchOS":
@@ -475,6 +499,7 @@ class WireSession:
             )
         self._tasks.append(asyncio.create_task(self._fill_uplink_gaps()))
         self._tasks.append(asyncio.create_task(self._limit_duration()))
+        self._push_complications_soon()
         if self._voicemail is not None and self._voicemails is not None and self.state == "ready":
             # Section 6.14: the call back connected, so the voicemail is used up.
             await asyncio.to_thread(self._voicemails.store.delete, self._voicemail.id)
@@ -571,18 +596,35 @@ class WireSession:
     async def _hand_over(self, request: protocol.ResumeRequest) -> bool:
         """This connection resumes another session; returns once that session lets the socket go."""
         target = self._find_session(request.session_id)
-        if target is None or target is self or not await target.resume(self.websocket, request.token):
+        if target is None or target is self or not await target.resume(
+            self.websocket, request.token, self._eluvix_principal, self._bearer_token
+        ):
             logger.info(f"Session {self.session_id}: resume not possible, starting a new session")
             return False
         self.handed_over = True
         self._closed = True
         return True
 
-    async def resume(self, websocket: WebSocket, token: str) -> bool:
-        """Moves this session onto `websocket`, then waits until the session stops using it."""
+    async def resume(
+        self, websocket: WebSocket, token: str, principal: Any = None, bearer_token: str | None = None
+    ) -> bool:
+        """Moves this session onto `websocket`, then waits until the session stops using it.
+
+        A tenant session resumes only for the same tenant (the resume token
+        alone is not a cross-tenant credential), and adopts the fresh
+        bearer token the new connection authenticated with.
+        """
         async with self._lock:
             if not self._resumable() or not hmac.compare_digest(token, self.resume_token):
                 return False
+            mine = getattr(self._eluvix_principal, "tenant_id", None)
+            theirs = getattr(principal, "tenant_id", None)
+            if mine != theirs:
+                return False
+            if bearer_token:
+                self._bearer_token = bearer_token
+                if self._eluvix_session is not None:
+                    self._eluvix_session.bearer_token = bearer_token
             old = self.websocket
             if not self._parked:
                 # The old socket has not dropped yet from the server's side.
@@ -616,6 +658,7 @@ class WireSession:
                 )
             )
         logger.info(f"Session {self.session_id}: resumed ({self.metrics.resumes})")
+        self._push_complications_soon()
         self._tasks.append(asyncio.create_task(self._close_quietly(old)))
         await released.wait()
         return True
@@ -710,6 +753,9 @@ class WireSession:
             if type_ == "voice.set":
                 await self._handle_voice_set(message)  # type: ignore[arg-type]
                 return
+            if type_ == "approval.decide":
+                await self._handle_approval_decide(message)  # type: ignore[arg-type]
+                return
             try:
                 reason = protocol.parse_end_reason(message)  # type: ignore[arg-type]
             except ProtocolError as e:
@@ -739,6 +785,60 @@ class WireSession:
             current=self.voice,
             changes_in_call=self.profile.voice_changes_in_call,
         )
+
+    def _push_complications_soon(self):
+        if self._eluvix_client is not None and self._bearer_token and self._eluvix_principal is not None:
+            self._tasks.append(asyncio.create_task(self._push_complications()))
+
+    async def _push_complications(self):
+        from watchtalk_server.eluvix import complications_frame
+
+        try:
+            status, data = await self._eluvix_client.fetch_complications(self._bearer_token)
+        except Exception as e:  # noqa: BLE001 - best-effort refresh
+            logger.warning(f"Session {self.session_id}: complications failed ({type(e).__name__})")
+            return
+        if status == 200 and self.state == "ready":
+            await self._send([complications_frame(data)])
+
+    async def _handle_approval_decide(self, message: dict[str, Any]):
+        """`approval.decide`: relay the wrist decision to the Brain, report back."""
+        try:
+            approval_id, decision = protocol.parse_approval_decide(message)
+        except ProtocolError as e:
+            await self._send([protocol.error(e.code)])
+            return
+        if self.state != "ready" or self._eluvix_client is None or not self._bearer_token:
+            await self._send([protocol.error("unexpected_message")])
+            return
+        self._tasks.append(asyncio.create_task(self._decide_approval(approval_id, decision)))
+
+    async def _decide_approval(self, approval_id: str, decision: str):
+        from watchtalk_server.eluvix import complications_frame
+
+        status, body = await self._eluvix_client.decide_approval(
+            self._bearer_token, approval_id, decision
+        )
+        ok = status == 200
+        result_status = str(body.get("status") or ("approved" if ok and decision == "approved" else ""))
+        if not ok and not result_status:
+            error = body.get("error")
+            result_status = str(error.get("code") if isinstance(error, dict) else error or status)
+        await self._send(
+            [
+                protocol.approval_result(
+                    approval_id,
+                    decision,
+                    ok=ok,
+                    status=result_status,
+                    message="" if ok else "That approval could not be recorded.",
+                )
+            ]
+        )
+        if ok:
+            comp_status, data = await self._eluvix_client.fetch_complications(self._bearer_token)
+            if comp_status == 200:
+                await self._send([complications_frame(data)])
 
     async def _handle_voice_set(self, message: dict[str, Any]):
         """`voice.set`: switch voice for the next sentence and optionally speak a preview."""

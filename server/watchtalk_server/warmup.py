@@ -30,6 +30,12 @@ def warm_up(profile: Profile, tool_settings: ToolSettings | None = None):
     `tool_settings` are the settings page's values: the tools turned off there
     are not in the agent's prompt.
     """
+    if profile.section("llm").get("service") == "eluvix-brain" or profile.section("stt").get(
+        "service"
+    ) == "eluvix-router":
+        # Remote Brain/Router gateway: nothing local to load into RAM.
+        logger.info(f"Profile {profile.name}: using Eluvix Brain/Router gateway")
+        return
     stt = profile.section("stt")
     if stt.get("service") == "whisper-mlx":
         _whisper_mlx(profile.name, stt)

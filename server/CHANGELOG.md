@@ -13,6 +13,21 @@ model pulled into Ollama says so.
 
 ## [Unreleased]
 
+### Added
+
+- Eluvix profile (Phase 8): multi-tenant WatchTalk gateway to an Eluvix
+  Brain (`ELUVIX_BRAIN_URL`, :3590) and Router (`ELUVIX_ROUTER_URL`, :3588).
+  `POST /pair` redeems 6-character pairing codes, `elx_brain_*` voice tokens
+  are verified against the Brain (30 s cache), `GET /complications` proxies
+  tenant complications, and Wire v1 gains `agent.route`, `approval.staged`,
+  `approval.result`, `complications.update` and client `approval.decide`
+  frames plus `options.tier` on `session.start` (all `protocol_version: 1`;
+  older clients ignore the new server frames). STT/TTS/agent turns go
+  through the Router/Brain only. Needs the new `ELUVIX_*` settings in `.env`
+  (see `.env.example`); unset, behaviour is unchanged. Watch app: a build
+  that understands the new frames shows route badges, wrist approvals and
+  complications; older builds keep working without them.
+
 ### Changed
 
 - Dependencies: fastapi 0.165.1, langchain-ollama 1.2.0 and soxr 1.2.0.
