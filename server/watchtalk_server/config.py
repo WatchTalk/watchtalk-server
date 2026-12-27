@@ -227,6 +227,15 @@ class Settings:
     check_in_state: Path | None = None
     # the chat thread's database; None is the default file.
     chat_db: Path | None = None
+    # Phase 8 Eluvix integration: all optional. Unset brain URL keeps the
+    # single-user static-token behaviour exactly as before.
+    eluvix_brain_url: str | None = None
+    eluvix_router_url: str | None = None
+    eluvix_router_api_key: str | None = None
+    eluvix_ca_cert: Path | None = None
+    eluvix_gateway_secret: str | None = None
+    tailnet_ws_url: str | None = None
+    tunnel_ws_url: str | None = None
 
     @property
     def profile_tools(self) -> list[str]:
@@ -283,14 +292,30 @@ def parse_http_url(env: dict[str, str], key: str) -> str | None:
     return url.rstrip("/")
 
 
+def parse_ws_url(env: dict[str, str], key: str) -> str | None:
+    """An optional ws(s) URL setting (the gateway URLs handed to a paired Watch)."""
+    url = env.get(key, "").strip()
+    if not url:
+        return None
+    if not re.fullmatch(r"wss?://[^\s/]+(/\S*)?", url):
+        raise ConfigError(f"{key} must be a ws or wss URL")
+    return url.rstrip("/")
+
+
 def load_settings(env: dict[str, str] | None = None) -> Settings:
     from watchtalk_server.push import load_apns_settings
 
     env = dict(os.environ) if env is None else env
     profile = load_profile(env.get("WATCHTALK_PROFILE", "").strip() or "missing")
+    eluvix_brain_url = parse_http_url(env, "ELUVIX_BRAIN_URL")
+    raw_tokens = env.get("WATCHTALK_TOKENS", "")
+    # With a Brain configured, dynamic elx_brain_* voice tokens are the
+    # credentials, so static tokens may be empty. Without one, fail closed
+    # exactly as before.
+    tokens = [] if eluvix_brain_url and not raw_tokens.strip() else parse_tokens(raw_tokens)
     return Settings(
         profile=profile,
-        tokens=parse_tokens(env.get("WATCHTALK_TOKENS", "")),
+        tokens=tokens,
         host=env.get("WATCHTALK_HOST", "127.0.0.1"),
         port=int(env.get("WATCHTALK_PORT", "8765")),
         log_level=env.get("WATCHTALK_LOG_LEVEL", "INFO").upper(),
@@ -313,4 +338,12 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         voicemail_store=_optional_path(env, "WATCHTALK_VOICEMAIL_STORE"),
         check_in_state=_optional_path(env, "WATCHTALK_CHECK_IN_STATE"),
         chat_db=_optional_path(env, "WATCHTALK_CHAT_DB"),
+        eluvix_brain_url=eluvix_brain_url,
+        eluvix_router_url=parse_http_url(env, "ELUVIX_ROUTER_URL")
+        or ("https://127.0.0.1:3588" if eluvix_brain_url else None),
+        eluvix_router_api_key=env.get("ELUVIX_ROUTER_API_KEY", "").strip() or None,
+        eluvix_ca_cert=_optional_path(env, "ELUVIX_CA_CERT"),
+        eluvix_gateway_secret=env.get("ELUVIX_WATCHTALK_GATEWAY_SECRET", "").strip() or None,
+        tailnet_ws_url=parse_ws_url(env, "WATCHTALK_TAILNET_URL"),
+        tunnel_ws_url=parse_ws_url(env, "WATCHTALK_TUNNEL_URL"),
     )

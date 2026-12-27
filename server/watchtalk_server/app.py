@@ -34,6 +34,7 @@ from watchtalk_server.commit import server_about, server_commit
 from watchtalk_server.config import SERVER_ROOT, ConfigError, Settings, load_settings
 from watchtalk_server.dashboard import HEADERS as DASHBOARD_HEADERS
 from watchtalk_server.dashboard import WEB_ROOT, DashboardAccess, add_dashboard
+from watchtalk_server.eluvix import EluvixClient, EluvixPrincipal
 from watchtalk_server.openings import RING_SECONDS, Openings, ring_key, voicemail_key
 from watchtalk_server.pipelines import Opening, call_timing, cue_lines
 from watchtalk_server.recordings import DEFAULT_ROOT as RECORDINGS_ROOT
@@ -64,7 +65,7 @@ def create_app(
     settings: Settings, tracer: Tracer | None = None, ringer: Ringer | None = None, runs: SessionRuns | None = None,
     web_root: Path = WEB_ROOT, voicemails: Voicemails | None = None,
     about: dict[str, str] | None = None, check_ins: CheckIns | None = None, openings: Openings | None = None,
-    chat: Chat | None = None,
+    chat: Chat | None = None, eluvix_client: EluvixClient | None = None,
 ) -> FastAPI:
     """`about`: this server's version and commit (`server_about`), looked up when not given."""
     # No redirects for a trailing slash: they would answer before any check.
@@ -75,10 +76,31 @@ def create_app(
     if ringer is None:
         ringer = Ringer(settings.apns, DeviceStore(settings.push_store or DEFAULT_STORE))
     app.state.ringer = ringer
-    # A Watch whose bearer token was removed gets no more rings or voicemail alerts.
-    owners = {owner_id(t) for t in settings.tokens}
-    ringer.store.keep_owners(owners)
-    ringer.alerts.keep_owners(owners)
+    # Phase 8: Brain-verified tenant tokens when a Brain is configured (or the
+    # eluvix profile is selected, in which case sessions fail closed without one).
+    if eluvix_client is None and (
+        settings.eluvix_brain_url or settings.profile.section("llm").get("service") == "eluvix-brain"
+    ):
+        try:
+            eluvix_client = EluvixClient(
+                brain_url=settings.eluvix_brain_url,
+                router_url=settings.eluvix_router_url,
+                router_api_key=settings.eluvix_router_api_key,
+                ca_cert=settings.eluvix_ca_cert,
+                gateway_secret=settings.eluvix_gateway_secret,
+                tailnet_ws_url=settings.tailnet_ws_url,
+                tunnel_ws_url=settings.tunnel_ws_url,
+            )
+        except FileNotFoundError as e:
+            raise ConfigError(str(e)) from None
+    app.state.eluvix = eluvix_client
+    if eluvix_client is None:
+        # A Watch whose bearer token was removed gets no more rings or voicemail alerts.
+        # With Eluvix on, tenant owners are dynamic and unknown at startup, so
+        # pruning by the static list would drop paired tenants' devices.
+        owners = {owner_id(t) for t in settings.tokens}
+        ringer.store.keep_owners(owners)
+        ringer.alerts.keep_owners(owners)
     # Section 6.14: a missed ring with a reason leaves a voicemail.
     if voicemails is None:
         voicemails = Voicemails(settings.profile, VoicemailStore(settings.voicemail_store or VOICEMAIL_STORE), ringer)
@@ -99,7 +121,7 @@ def create_app(
             (s for s in sessions if s.session_id == session_id and not s.handed_over), None
         )
 
-    samples = VoiceSamples(settings.profile)
+    samples = VoiceSamples(settings.profile, eluvix_client=eluvix_client)
     store = ToolSettingsStore(
         settings.settings_file, settings.profile_tools, call_timing(settings.profile, ToolSettings())
     )
@@ -186,7 +208,9 @@ def create_app(
     app.state.recordings = recordings
     # prepared once the server is listening (`WatchTalkServer.startup`), and again when the settings change.
     # with the tool cue lines, so a slow tool turn's line plays at once.
-    acknowledgments = Acknowledgments(settings.profile, cue_lines=cue_lines(settings.profile))
+    acknowledgments = Acknowledgments(
+        settings.profile, cue_lines=cue_lines(settings.profile), eluvix_client=eluvix_client
+    )
     app.state.acknowledgments = acknowledgments
     about = about or server_about()
     # chat with the agent; the summaries wait while a call is open.
@@ -225,44 +249,136 @@ def create_app(
     add_dashboard(app, store, reader, web_root, recordings, acknowledgments, about)
     app.add_middleware(DashboardAccess)
 
-    def denial(headers, peer: str | None, what: str = "request") -> Response | None:
-        """Section 7 for HTTP requests too: 429 after repeated failures, else 401 without a valid token."""
+    async def authenticate(
+        headers, peer: str | None, what: str = "request"
+    ) -> tuple[Response | None, EluvixPrincipal | None, str | None]:
+        """Section 7, plus Phase 8 Brain tokens: 429 after repeated failures,
+        else a static token or a Brain-verified ``elx_brain_*`` voice token.
+
+        Returns ``(denial, principal, raw_token)``; exactly one of denial or
+        raw_token is set. ``principal`` is set only for tenant tokens.
+        """
         client = client_key(headers, peer)
         retry_after = limiter.retry_after(client)
         if retry_after is not None:
             logger.info(f"Rejected {what}: too many failed token checks")
-            return Response(status_code=429, headers={"Retry-After": str(max(math.ceil(retry_after), 1))})
-        if not authorized(headers.get("authorization"), settings.tokens):
-            limiter.record_failure(client)
-            logger.info(f"Rejected {what}: missing, malformed, or unknown bearer token")
-            return Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})
-        return None
+            return (
+                Response(status_code=429, headers={"Retry-After": str(max(math.ceil(retry_after), 1))}),
+                None,
+                None,
+            )
+        raw = bearer_token(headers.get("authorization"))
+        if settings.tokens and authorized(headers.get("authorization"), settings.tokens):
+            return None, None, raw
+        if eluvix_client is not None and raw and raw.startswith("elx_brain_"):
+            principal = await eluvix_client.verify_watch_token(raw)
+            if principal is not None:
+                return None, principal, raw
+        limiter.record_failure(client)
+        logger.info(f"Rejected {what}: missing, malformed, or unknown bearer token")
+        return Response(status_code=401, headers={"WWW-Authenticate": "Bearer"}), None, None
 
     @app.get("/healthz")
     async def healthz():
         # The install script waits for the version and commit it installed.
         return {"status": "ok", **about}
 
+    # MARK: Eluvix pairing and complications (Phase 8)
+
+    @app.post("/pair")
+    async def pair(request: Request):
+        """Redeem a 6-character Brain pairing code; no bearer token yet.
+
+        Rate-limited by the same failure limiter as token checks: repeated
+        invalid codes trip 429 before the Brain is asked again.
+        """
+        if eluvix_client is None or not eluvix_client.brain_url:
+            return Response(status_code=404)
+        client = client_key(request.headers, request.client.host if request.client else None)
+        retry_after = limiter.retry_after(client)
+        if retry_after is not None:
+            return Response(
+                status_code=429, headers={"Retry-After": str(max(math.ceil(retry_after), 1))}
+            )
+        raw_body = await request.body()
+        if len(raw_body) > 8192:
+            return JSONResponse({"error": "invalid_pairing_request"}, status_code=413)
+        try:
+            payload = json.loads(raw_body) if raw_body.strip() else None
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict) or not isinstance(payload.get("code"), str):
+            return JSONResponse({"error": "invalid_pairing_request"}, status_code=400)
+        fallback = settings.tailnet_ws_url or settings.tunnel_ws_url
+        if not fallback:
+            host = (request.headers.get("host") or "").strip()
+            if host and not any(c in host for c in " /\\"):
+                scheme = "wss" if request.headers.get("x-forwarded-proto") == "https" else "ws"
+                fallback = f"{scheme}://{host}/ws"
+        status_code, body, headers = await eluvix_client.redeem_pair(payload, client, fallback)
+        if status_code in (401, 403):
+            limiter.record_failure(client)
+        return JSONResponse(body, status_code=status_code, headers=headers)
+
+    @app.get("/complications")
+    async def complications(request: Request):
+        denied, principal, raw_token = await authenticate(
+            request.headers, request.client.host if request.client else None
+        )
+        if denied:
+            return denied
+        if eluvix_client is None or principal is None or not raw_token:
+            return JSONResponse(
+                {
+                    "clusterShield": "green",
+                    "pendingApprovals": 0,
+                    "nextCommitment": "Ready",
+                    "shortText": "OK",
+                    "updatedAt": "",
+                }
+            )
+        status_code, data = await eluvix_client.fetch_complications(raw_token)
+        return JSONResponse(data, status_code=status_code)
+
     # MARK: Voices (section 6.12)
 
     @app.get("/voices")
     async def voices(request: Request):
-        if denied := denial(request.headers, request.client.host if request.client else None):
+        denied, principal, raw_token = await authenticate(
+            request.headers, request.client.host if request.client else None
+        )
+        if denied:
             return denied
         profile = settings.profile
-        if not profile.voices:
-            return JSONResponse({"voices": [], "samples": False})
-        return JSONResponse(
-            {
+        body: dict = (
+            {"voices": [], "samples": False}
+            if not profile.voices
+            else {
                 "voices": [{"id": v.id, "name": v.name} for v in profile.voices],
                 "voice": profile.default_voice,
                 "samples": samples.available,
             }
         )
+        if eluvix_client is not None:
+            body["eluvix"] = {
+                "enabled": True,
+                "tier": "auto",
+                "tiers": [
+                    "auto",
+                    "eluvix/fast-local",
+                    "eluvix/code-specialist",
+                    "eluvix/heavy-reasoning",
+                    "eluvix/frontier-verified",
+                ],
+            }
+        return JSONResponse(body)
 
     @app.get("/voices/{voice_id}/sample")
     async def voice_sample(voice_id: str, request: Request):
-        if denied := denial(request.headers, request.client.host if request.client else None):
+        denied, principal, raw_token = await authenticate(
+            request.headers, request.client.host if request.client else None
+        )
+        if denied:
             return denied
         try:
             audio = await samples.sample(voice_id)
@@ -276,12 +392,15 @@ def create_app(
     @app.get("/voices/{voice_id}/acknowledgment")
     async def voice_acknowledgment(voice_id: str, request: Request):
         # Section 6.12: the Watch keeps this clip and plays it itself the moment a call's audio starts.
-        if denied := denial(request.headers, request.client.host if request.client else None):
+        denied, principal, raw_token = await authenticate(
+            request.headers, request.client.host if request.client else None
+        )
+        if denied:
             return denied
         try:
             clip = app.state.acknowledgments.watch_clip(voice_id, app.state.tool_settings.current)
             # the Watch's voice, for the next prepared line, until a call says otherwise.
-            if voicemails.last_voice is None:
+            if principal is None and voicemails.last_voice is None:
                 voicemails.last_voice = voice_id
         except NoAcknowledgment:
             logger.info("Acknowledgment for the Watch: none (404)")
@@ -301,7 +420,10 @@ def create_app(
 
     @app.put("/push/voip")
     async def register_voip(request: Request):
-        if denied := denial(request.headers, request.client.host if request.client else None):
+        denied, principal, raw_token = await authenticate(
+            request.headers, request.client.host if request.client else None
+        )
+        if denied:
             return denied
         try:
             body = await request.json()
@@ -311,13 +433,18 @@ def create_app(
         environment = body.get("environment") if isinstance(body, dict) else None
         if not valid_token(token) or environment not in ENVIRONMENTS:
             return JSONResponse({"error": "invalid_registration"}, status_code=400)
-        ringer.store.register(token, environment, owner_id(bearer_token(request.headers.get("authorization")) or ""))
+        ringer.store.register(
+            token, environment, principal.owner_key if principal else owner_id(raw_token or "")
+        )
         logger.info(f"VoIP push token registered ({environment})")
         return Response(status_code=204)
 
     @app.put("/push/alert")
     async def register_alert(request: Request):
-        if denied := denial(request.headers, request.client.host if request.client else None):
+        denied, principal, raw_token = await authenticate(
+            request.headers, request.client.host if request.client else None
+        )
+        if denied:
             return denied
         try:
             body = await request.json()
@@ -327,14 +454,22 @@ def create_app(
         environment = body.get("environment") if isinstance(body, dict) else None
         if not valid_token(token) or environment not in ENVIRONMENTS:
             return JSONResponse({"error": "invalid_registration"}, status_code=400)
-        ringer.alerts.register(token, environment, owner_id(bearer_token(request.headers.get("authorization")) or ""))
+        ringer.alerts.register(
+            token, environment, principal.owner_key if principal else owner_id(raw_token or "")
+        )
         logger.info(f"Alert push token registered ({environment})")
         return Response(status_code=204)
 
     @app.post("/calls")
     async def ring(request: Request):
-        if denied := denial(request.headers, request.client.host if request.client else None):
+        denied, principal, raw_token = await authenticate(
+            request.headers, request.client.host if request.client else None
+        )
+        if denied:
             return denied
+        if principal is not None:
+            # Ringing is the single-user agent's; it would ring every tenant.
+            return JSONResponse({"error": "forbidden"}, status_code=403)
         # Section 6.14: an optional reason, which the agent opens with, or leaves as a voicemail.
         raw = await request.body()
         reason = None
@@ -358,23 +493,39 @@ def create_app(
 
     @app.post("/calls/{call_id}/missed")
     async def missed(call_id: str, request: Request):
-        if denied := denial(request.headers, request.client.host if request.client else None):
+        denied, principal, raw_token = await authenticate(
+            request.headers, request.client.host if request.client else None
+        )
+        if denied:
             return denied
+        if principal is not None:
+            return Response(status_code=404)
         return Response(status_code=204 if ringer.missed(call_id) else 404)
 
     @app.get("/voicemails")
     async def waiting_voicemails(request: Request):
         # every waiting voicemail, newest first.
-        if denied := denial(request.headers, request.client.host if request.client else None):
+        denied, principal, raw_token = await authenticate(
+            request.headers, request.client.host if request.client else None
+        )
+        if denied:
             return denied
+        if principal is not None:
+            # Voicemail is single-user state with no tenant owner; tenants see none.
+            return JSONResponse({"voicemails": []}, headers={"Cache-Control": "no-store"})
         waiting = await asyncio.to_thread(voicemails.store.all)
         return JSONResponse({"voicemails": [v.summary() for v in waiting]}, headers={"Cache-Control": "no-store"})
 
     @app.get("/voicemail")
     async def voicemail(request: Request):
         # The newest only, for older Watch builds.
-        if denied := denial(request.headers, request.client.host if request.client else None):
+        denied, principal, raw_token = await authenticate(
+            request.headers, request.client.host if request.client else None
+        )
+        if denied:
             return denied
+        if principal is not None:
+            return Response(status_code=404)
         newest = await asyncio.to_thread(voicemails.store.newest)
         if newest is None:
             return Response(status_code=404)
@@ -382,8 +533,13 @@ def create_app(
 
     @app.get("/voicemail/{voicemail_id}/audio")
     async def voicemail_audio(voicemail_id: str, request: Request):
-        if denied := denial(request.headers, request.client.host if request.client else None):
+        denied, principal, raw_token = await authenticate(
+            request.headers, request.client.host if request.client else None
+        )
+        if denied:
             return denied
+        if principal is not None:
+            return Response(status_code=404)
         audio = await asyncio.to_thread(voicemails.store.audio, voicemail_id)
         if audio is None:
             return Response(status_code=404)
@@ -391,8 +547,13 @@ def create_app(
 
     @app.delete("/voicemail/{voicemail_id}")
     async def delete_voicemail(voicemail_id: str, request: Request):
-        if denied := denial(request.headers, request.client.host if request.client else None):
+        denied, principal, raw_token = await authenticate(
+            request.headers, request.client.host if request.client else None
+        )
+        if denied:
             return denied
+        if principal is not None:
+            return Response(status_code=404)
         deleted = await asyncio.to_thread(voicemails.store.delete, voicemail_id)
         if deleted:
             openings.discard(voicemail_key(voicemail_id))
@@ -405,8 +566,13 @@ def create_app(
     async def voice_opening(voice_id: str, request: Request):
         # the first line of a ring (`call_id`) or a call back (`voicemail_id`) in this voice, which the
         # Watch plays itself as the call's audio starts. Under /voices, which the tunnel already routes.
-        if denied := denial(request.headers, request.client.host if request.client else None):
+        denied, principal, raw_token = await authenticate(
+            request.headers, request.client.host if request.client else None
+        )
+        if denied:
             return denied
+        if principal is not None:
+            return Response(status_code=404)
         call_id = request.query_params.get("call_id")
         voicemail_id = request.query_params.get("voicemail_id")
         if (call_id is None) == (voicemail_id is None):
@@ -429,14 +595,29 @@ def create_app(
     async def websocket_endpoint(websocket: WebSocket):
         # Section 7: refuse a client with too many failed token checks (429),
         # then check the token before the upgrade; reject with HTTP 401.
-        if denied := denial(websocket.headers, websocket.client.host if websocket.client else None, "upgrade"):
+        denied, principal, raw_token = await authenticate(
+            websocket.headers, websocket.client.host if websocket.client else None, "upgrade"
+        )
+        if denied:
             await websocket.send_denial_response(denied)
+            return
+        eluvix_profile = settings.profile.section("llm").get("service") == "eluvix-brain"
+        if principal is not None and not eluvix_profile:
+            # A tenant token must never reach the single-user local agent/tools.
+            logger.info("Rejected upgrade: Eluvix tenant token on a non-Eluvix profile")
+            await websocket.send_denial_response(Response(status_code=403))
+            return
+        if principal is None and eluvix_profile:
+            # A static token has no tenant identity for the Brain turn.
+            logger.info("Rejected upgrade: static token on the Eluvix profile")
+            await websocket.send_denial_response(Response(status_code=403))
             return
         await websocket.accept()
         primer.connected()
         session = WireSession(
             websocket, settings, find_session, tracer, store, answer_ring, runs, recordings, acknowledgments,
             voicemails, check_ins, openings, call_threads,
+            eluvix_client=eluvix_client, eluvix_principal=principal, bearer_token=raw_token,
         )
         sessions.add(session)
         logger.info(f"Session {session.session_id}: connected (profile {settings.profile.name})")
@@ -445,7 +626,7 @@ def create_app(
         finally:
             sessions.discard(session)
             # The next voicemail speaks in the voice of the last call.
-            if session.voice is not None and not session.handed_over:
+            if session.voice is not None and not session.handed_over and principal is None:
                 voicemails.last_voice = session.voice
 
     return app

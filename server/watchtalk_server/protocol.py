@@ -53,7 +53,10 @@ MAX_CALL_ID_LENGTH = 64
 # Section 6.5: longest `options.voicemail_id` (a voicemail being called back about, section 6.14).
 MAX_VOICEMAIL_ID_LENGTH = 64
 
-CLIENT_TYPES = {"session.start", "session.end", "voice.set"}
+CLIENT_TYPES = {"session.start", "session.end", "voice.set", "approval.decide"}
+MAX_TIER_LENGTH = 64
+MAX_APPROVAL_ID_LENGTH = 128
+APPROVAL_DECISIONS = {"approved", "rejected"}
 CLIENT_END_REASONS = {"user_hangup", "client_error"}
 
 
@@ -197,6 +200,64 @@ def error(code: str) -> dict[str, Any]:
     return _message("error", code=code, message=spec.message, fatal=spec.fatal)
 
 
+def agent_route(
+    upstream: str, model: str, tier: str = "auto", local: bool = True, cost_usd: float = 0.0
+) -> dict[str, Any]:
+    """Phase 8: which upstream served a turn (local vs cloud badge on the Watch)."""
+    return _message(
+        "agent.route",
+        upstream=str(upstream)[:64],
+        model=str(model)[:128],
+        tier=str(tier)[:64],
+        local=bool(local),
+        cost_usd=round(float(cost_usd), 6),
+    )
+
+
+def approval_staged(
+    approval_id: str, kind: str, title: str, voice_approvable: bool, expires_at: str | None = None
+) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "approval_id": str(approval_id)[:128],
+        "kind": str(kind)[:64],
+        "title": str(title)[:240],
+        "voice_approvable": bool(voice_approvable),
+    }
+    if expires_at:
+        fields["expires_at"] = str(expires_at)[:64]
+    return _message("approval.staged", **fields)
+
+
+def approval_result(
+    approval_id: str, decision: str, ok: bool, status: str = "", message: str = ""
+) -> dict[str, Any]:
+    return _message(
+        "approval.result",
+        approval_id=str(approval_id)[:128],
+        decision=str(decision)[:32],
+        ok=bool(ok),
+        status=str(status)[:64],
+        message=str(message)[:240],
+    )
+
+
+def complications_update(
+    cluster_shield: str,
+    pending_approvals: int,
+    next_commitment: str,
+    short_text: str = "OK",
+    updated_at: str = "",
+) -> dict[str, Any]:
+    return _message(
+        "complications.update",
+        cluster_shield=str(cluster_shield)[:16],
+        pending_approvals=max(0, int(pending_approvals)),
+        next_commitment=str(next_commitment)[:240],
+        short_text=str(short_text)[:24],
+        updated_at=str(updated_at)[:64],
+    )
+
+
 # MARK: - Client -> server parsing
 
 
@@ -227,6 +288,8 @@ class StartRequest:
     acknowledged: bool = False
     # `options.opening_played`: the Watch played the ring's or call back's prepared first line (section 6.17).
     opening_played: bool = False
+    # `options.tier`: the Switchyard tier the Watch selected (Phase 8), or None.
+    tier: str | None = None
 
 
 def text_too_large(text: str) -> bool:
@@ -306,6 +369,9 @@ def parse_start(message: dict[str, Any]) -> StartRequest:
         isinstance(voicemail_id, str) and 0 < len(voicemail_id) <= MAX_VOICEMAIL_ID_LENGTH
     ):
         raise ProtocolError("invalid_message")
+    tier = options.get("tier")
+    if tier is not None and not (isinstance(tier, str) and 0 < len(tier) <= MAX_TIER_LENGTH):
+        raise ProtocolError("invalid_message")
     acknowledged = options.get("acknowledged", False)
     opening_played = options.get("opening_played", False)
     if not isinstance(acknowledged, bool) or not isinstance(opening_played, bool):
@@ -327,6 +393,7 @@ def parse_start(message: dict[str, Any]) -> StartRequest:
         voicemail_id=voicemail_id,
         acknowledged=acknowledged,
         opening_played=opening_played,
+        tier=tier,
     )
 
 
@@ -381,6 +448,19 @@ def parse_voice_set(message: dict[str, Any]) -> tuple[str, bool]:
     if not _voice_id(voice) or not isinstance(preview, bool):
         raise ProtocolError("invalid_message")
     return voice, preview
+
+
+def parse_approval_decide(message: dict[str, Any]) -> tuple[str, str]:
+    """An `approval.decide`: `(approval_id, decision)`, approved or rejected."""
+    approval_id = message.get("approval_id")
+    decision = message.get("decision")
+    if (
+        not isinstance(approval_id, str)
+        or not (0 < len(approval_id.strip()) <= MAX_APPROVAL_ID_LENGTH)
+        or decision not in APPROVAL_DECISIONS
+    ):
+        raise ProtocolError("invalid_message")
+    return approval_id.strip(), decision
 
 
 MAX_CLIENT_STATS = 48

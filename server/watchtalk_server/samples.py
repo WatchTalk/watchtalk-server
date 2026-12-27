@@ -12,6 +12,7 @@ import io
 import os
 import wave
 from collections.abc import Mapping
+from typing import Any
 
 from loguru import logger
 
@@ -28,9 +29,12 @@ class SampleUnavailable(Exception):
 class VoiceSamples:
     """Synthesizes and caches one WAV sample per offered voice."""
 
-    def __init__(self, profile: Profile, env: Mapping[str, str] | None = None):
+    def __init__(
+        self, profile: Profile, env: Mapping[str, str] | None = None, eluvix_client: Any = None
+    ):
         self._profile = profile
         self._env = os.environ if env is None else env
+        self._eluvix_client = eluvix_client
         self._cache: dict[str, bytes] = {}
         # One synthesis at a time: it competes with calls for the CPU.
         self._lock = asyncio.Lock()
@@ -60,10 +64,12 @@ class VoiceSamples:
             return reply_tone(PREVIEW_SECONDS, pitch=VOICE_PITCH.get(voice, VOICE_PITCH["low"]))
         from watchtalk_server.pipelines import PREVIEW_LINE
 
-        return await speak_line(self._profile, self._env, voice, PREVIEW_LINE)
+        return await speak_line(self._profile, self._env, voice, PREVIEW_LINE, self._eluvix_client)
 
 
-async def speak_line(profile: Profile, env: Mapping[str, str], voice: str | None, line: str) -> bytes:
+async def speak_line(
+    profile: Profile, env: Mapping[str, str], voice: str | None, line: str, eluvix_client: Any = None
+) -> bytes:
     """Runs `line` through the profile's TTS service alone and collects its audio (24 kHz mono PCM16).
 
     Used for voice samples and the acknowledgment; `voice` None is the service's own voice.
@@ -87,7 +93,7 @@ async def speak_line(profile: Profile, env: Mapping[str, str], voice: str | None
                 await self.push_frame(frame, direction)
 
     worker = PipelineWorker(
-        Pipeline([tts_service(profile, env, voice), Collector()]),
+        Pipeline([tts_service(profile, env, voice, eluvix_client), Collector()]),
         params=PipelineParams(audio_out_sample_rate=protocol.DOWNLINK_SAMPLE_RATE),
         enable_rtvi=False,
         idle_timeout_secs=None,

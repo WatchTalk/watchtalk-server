@@ -9,6 +9,9 @@ dependencies = [
     # whisper module also imports faster-whisper, hence the `whisper` extra.
     "pipecat-ai[mlx-whisper]==1.17.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "fastapi",
+    # Brain/Router HTTP client for the Eluvix profile (already in the lock
+    # transitively; direct now that watchtalk_server imports it).
+    "httpx",
     "uvicorn[standard]",
     "langchain==1.5.2",
     "langchain-ollama==1.2.0",
