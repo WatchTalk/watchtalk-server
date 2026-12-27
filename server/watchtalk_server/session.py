@@ -820,7 +820,13 @@ class WireSession:
             self._bearer_token, approval_id, decision
         )
         ok = status == 200
-        result_status = str(body.get("status") or ("approved" if ok and decision == "approved" else ""))
+        approval_obj = body.get("approval")
+        nested_status = approval_obj.get("status") if isinstance(approval_obj, dict) else None
+        result_status = str(
+            nested_status
+            or body.get("status")
+            or (decision if ok else "")
+        )
         if not ok and not result_status:
             error = body.get("error")
             result_status = str(error.get("code") if isinstance(error, dict) else error or status)
