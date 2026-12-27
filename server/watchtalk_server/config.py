@@ -298,7 +298,7 @@ def parse_ws_url(env: dict[str, str], key: str) -> str | None:
     if not url:
         return None
     if not re.fullmatch(r"wss?://[^\s/]+(/\S*)?", url):
-        raise ConfigError(f"{key} must be a ws:// or wss:// URL")
+        raise ConfigError(f"{key} must be a ws or wss URL")
     return url.rstrip("/")
 
 
