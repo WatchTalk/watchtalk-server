@@ -31,6 +31,8 @@ model pulled into Ollama says so.
 ### Changed
 
 - Dependencies: fastapi 0.165.1, langchain-ollama 1.2.0 and soxr 1.2.0.
+- Dependencies updated: fastapi 0.167.0, langchain 1.6.0, mlflow-tracing
+  3.18.1 and fusetools 1.1.0.
 - Web app dependencies: React 19.3, React Router 8.5.5, Vite 8.4.4, Kumo
   2.22 and TypeScript 7.1.
 
