@@ -13,14 +13,14 @@ dependencies = [
     # transitively; direct now that watchtalk_server imports it).
     "httpx",
     "uvicorn[standard]",
-    "langchain==1.5.2",
+    "langchain==1.6.0",
     "langchain-ollama==1.2.0",
-    "mlflow-tracing==3.18.0",
+    "mlflow-tracing==3.18.1",
     # Sound-alike matching of todo words that speech-to-text misheard.
     "jellyfish==1.3.0",
     # Google Sheets for the chore tools, with the owner's usual auth:
     # the service account from AWS Secrets Manager, delegated to the owner.
-    "fusetools[gsuite,aws]==1.0.2",
+    "fusetools[gsuite,aws]==1.1.0",
     # Resamples WAVs for `watchtalk-testclient`; Pipecat stopped depending on it in 1.16.
     "soxr==1.2.0",
 ]
