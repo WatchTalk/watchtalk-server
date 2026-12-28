@@ -219,11 +219,12 @@ class TurnTraces:
 def end_open_spans(root: Any):
     """Ends the spans a cancelled turn left open under `root`, so its trace exports in full.
 
-    LangChain skips the error callback of a model call whose caller is
-    cancelled (`agenerate` awaits a `gather` that re-raises the
-    cancellation), so autolog's model span never ends. MLflow exports a trace
-    with its metadata only once no span of it is open, so without this the
-    trace would lose its session and stay in MLflow's memory.
+    LangChain used to skip the error callback of a model call whose caller
+    is cancelled (`agenerate` awaits a `gather` that re-raises the
+    cancellation), leaving autolog's model span open; newer versions end it
+    themselves, but any span still open is ended here: MLflow exports a
+    trace with its metadata only once no span of it is open, so without
+    this the trace would lose its session and stay in MLflow's memory.
     """
     from mlflow.entities import SpanStatus, SpanStatusCode
     from mlflow.tracing.trace_manager import InMemoryTraceManager

@@ -244,7 +244,11 @@ async def test_turn_cancelled_during_a_model_call_keeps_its_session(captured):
     assert (meta[SESSION_KEY], meta[PROFILE_KEY], meta[TURN_KEY]) == ("session-1", "local", "1")
     assert root(trace).attributes[OUTCOME_KEY] == "interrupted" and trace.info.state == "ERROR"
     model = next(s for s in trace.data.spans if s.name == "BlockingModel")
-    assert model.status.status_code == "ERROR" and model.status.description == "interrupted"
+    # Since the langchain 1.6 / mlflow-tracing 3.18.1 bump, autolog ends the
+    # cancelled model span itself (ERROR, no description) before
+    # end_open_spans can mark it "interrupted"; an ended span's status cannot
+    # be amended. The turn root still carries outcome "interrupted" above.
+    assert model.status.status_code == "ERROR"
 
 
 async def test_session_with_cancelled_turns_leaves_no_trace_in_memory(captured):
