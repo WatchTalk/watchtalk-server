@@ -1309,7 +1309,71 @@ different value switches profile. The hosted-provider profiles of phase 1
 | Profile | Kind | Pipeline |
 | --- | --- | --- |
 | `local` | `pipeline` | audio -> MLX Whisper STT -> Ollama agent with tools (section 8.5) -> Kokoro TTS -> audio, all self-hosted |
+| `eluvix` | `pipeline` | audio -> Eluvix Router `:3588` Whisper STT -> Eluvix Brain `:3590` SSE turn -> Eluvix Router `:3588` Kokoro TTS -> audio, multi-tenant stateless gateway |
 | `fake` | `fake` | Test tones, no models; development and tests only |
+
+#### 8.2.1 Eluvix multi-tenant gateway (`WATCHTALK_PROFILE=eluvix`)
+
+When `WATCHTALK_PROFILE=eluvix` (defined in `server/profiles/eluvix.toml`), the
+server acts as a stateless, multi-tenant Wire v1 voice gateway in front of
+Eluvix Brain (`:3590`) and Eluvix Router (`:3588`). No direct Ollama or cloud
+provider calls are made from this server, and `WATCHTALK_TOKENS` may be empty
+when `ELUVIX_BRAIN_URL` is configured.
+
+- **Token verification and pairing (`elx_brain_*` via `:3590`):** Clients pair
+  by sending a 6-character code to `POST /pair`, which forwards only pairing
+  fields to `<ELUVIX_BRAIN_URL>/api/v1/auth/pair/redeem` and returns the
+  gateway's `tailnet_url` / `tunnel_url`. The Watch holds only its revocable
+  `elx_brain_*` voice token. On HTTP and WebSocket requests the server checks
+  `GET <ELUVIX_BRAIN_URL>/api/v1/watch/session`, caching verified
+  `EluvixPrincipal` records keyed by SHA-256 of the raw token for 30 s
+  (bounded at 512 entries). If `ELUVIX_WATCHTALK_GATEWAY_SECRET` is configured,
+  it is sent in `x-eluvix-gateway-secret` so the Brain may return a tenant
+  `routerApiKey`.
+- **Audio routing (`:3588` Whisper / Kokoro):** `EluvixRouterSTTService`
+  packages VAD-segmented 16 kHz mono PCM16 as an in-memory WAV (`io.BytesIO`)
+  and posts to `<ELUVIX_ROUTER_URL>/api/v1/audio/transcriptions`
+  (`model="whisper-1"`). `EluvixRouterTTSService` posts clause text to
+  `<ELUVIX_ROUTER_URL>/api/v1/audio/speech` (`model="kokoro"`), decodes WAV in
+  memory, folds stereo, resamples to 24 kHz mono PCM16, and yields 40 ms
+  `TTSAudioRawFrame` chunks. All Router calls set
+  `x-eluvix-model-ceiling: local-only`, `x-eluvix-hops: 1`, and
+  `X-Eluvix-Tenant: <tenant_id>`.
+- **Stateless zero-WAV multi-tenancy:** For any authenticated
+  `EluvixPrincipal`, segment WAV recording (`_start_recording`) returns `None`
+  and single-user SQLite call-thread logging (`_open_call_log`) is skipped so
+  neither audio files nor transcripts persist on the gateway. Single-user
+  endpoints isolate tenant tokens: `GET /voicemails` returns
+  `{"voicemails": []}`, `GET /voicemail` and `DELETE /voicemail/{id}` return
+  `404`, and `POST /calls` returns `403`.
+- **Phase 8 Wire v1 control frames:** `EluvixBrainLLMService` streams SSE from
+  `POST <ELUVIX_BRAIN_URL>/api/v1/chat` (`voiceMode: true`) and maps events to
+  version-1 frames:
+  - `agent.route` (server -> Watch): `upstream`, `model`, `tier`, `local`,
+    `cost_usd`.
+  - `approval.staged` (server -> Watch): `approval_id`, `kind`, `title`,
+    `voice_approvable`, optional `expires_at`. When `voice_approvable` is
+    `false`, the server appends `" Queued on your phone for a Passkey tap."`
+    (`PASSKEY_LINE`) instead of treating the action as voice-approvable.
+  - `approval.decide` (Watch -> server): `approval_id`, `decision`
+    (`"approved"` or `"rejected"`), relayed to
+    `POST <ELUVIX_BRAIN_URL>/api/v1/approvals/{id}/decide`.
+  - `approval.result` (server -> Watch): `approval_id`, `decision`, `ok`,
+    `status`, `message`.
+  - `complications.update` (server -> Watch): `cluster_shield`,
+    `pending_approvals`, `next_commitment`, `short_text`, `updated_at`, sent on
+    session start, after tool/approval events, and after successful
+    `approval.decide` calls (also available over `GET /complications`).
+  - Note: voice approval gating is carried by the `voice_approvable` boolean on
+    `approval.staged`, and decisions travel on `approval.decide`; there is no
+    separate `voice_approve` control-frame type in `protocol.py`.
+- **Fail-closed TLS:** `httpx.AsyncClient` always runs with `trust_env=False`
+  and never disables certificate verification. If `ELUVIX_CA_CERT` is set to
+  a path that does not exist, startup raises `FileNotFoundError` immediately.
+  Configuration keys are listed in `server/.env.example`: `ELUVIX_BRAIN_URL`,
+  `ELUVIX_ROUTER_URL`, `ELUVIX_ROUTER_API_KEY`, `ELUVIX_CA_CERT`,
+  `ELUVIX_WATCHTALK_GATEWAY_SECRET`, `WATCHTALK_TAILNET_URL`, and
+  `WATCHTALK_TUNNEL_URL`.
 
 ```text
 Pipeline: [audio] -> [STT] -> [LLM] -> [TTS] -> [audio]
