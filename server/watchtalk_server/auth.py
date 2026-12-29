@@ -2,6 +2,7 @@
 """
 
 import hmac
+import ipaddress
 import time
 from collections import deque
 from collections.abc import Callable
@@ -60,6 +61,23 @@ class FailureLimiter:
             return None
         return max(self.window_seconds - (now - failures[0]), 0.0)
 
+    def reserve(self, client: str) -> bool:
+        """Tentatively count an in-flight check, so parallel guesses cannot
+        all pass the gate before any failure is recorded. Call
+        `clear_one` when the check succeeds; on failure the reservation
+        simply stands as the recorded failure."""
+        if self.retry_after(client) is not None:
+            return False
+        self.record_failure(client)
+        return True
+
+    def clear_one(self, client: str):
+        failures = self._failures.get(client)
+        if failures:
+            failures.pop()
+            if not failures:
+                del self._failures[client]
+
     def record_failure(self, client: str):
         now = self._clock()
         if client not in self._failures and len(self._failures) >= self.MAX_CLIENTS:
@@ -85,8 +103,16 @@ def client_key(headers, peer_host: str | None) -> str:
     """The client address the limit is keyed by.
 
     Cloudflare's edge sets `CF-Connecting-IP` on requests through the tunnel
-    and overwrites any value the client sent. The server binds loopback, so
-    every other request comes from a local proxy (`tailscale serve`) or a local
-    process, and is keyed by the socket peer.
+    and overwrites any value the client sent -- but only a loopback peer
+    (the local tunnel/proxy) may assert it. A direct non-loopback peer
+    could otherwise spoof the header to evade the limiter or lock out
+    another client, so it is ignored there.
     """
-    return headers.get("cf-connecting-ip") or peer_host or "unknown"
+    if peer_host in ("127.0.0.1", "::1", "localhost"):
+        forwarded = headers.get("cf-connecting-ip")
+        if forwarded:
+            try:
+                return str(ipaddress.ip_address(forwarded.strip()))
+            except ValueError:
+                pass
+    return peer_host or "unknown"

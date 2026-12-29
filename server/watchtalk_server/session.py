@@ -105,6 +105,7 @@ class WireSession:
         self._runner: WorkerRunner | None = None
         self._runner_task: asyncio.Task | None = None
         self._tasks: list[asyncio.Task] = []
+        self._max_tasks = 32
         self._agent_text: list[str] = []
         self._uplink_seen = False
         self._find_session = find_session
@@ -173,6 +174,18 @@ class WireSession:
         return self._parked
 
     # MARK: - Lifecycle
+
+    def _spawn(self, coro) -> asyncio.Task | None:
+        """Bounded background task: prune finished, refuse past the cap
+        (closing the coroutine) so a client cannot grow tasks unbounded."""
+        self._tasks = [t for t in self._tasks if not t.done()]
+        if len(self._tasks) >= self._max_tasks:
+            coro.close()
+            logger.warning(f"Session {self.session_id}: background task cap reached, dropping")
+            return None
+        task = asyncio.create_task(coro)
+        self._tasks.append(task)
+        return task
 
     async def run(self):
         """Runs the session to its end. The socket is already accepted."""
@@ -497,8 +510,8 @@ class WireSession:
                     voice=self._voice_state(),
                 )
             )
-        self._tasks.append(asyncio.create_task(self._fill_uplink_gaps()))
-        self._tasks.append(asyncio.create_task(self._limit_duration()))
+        self._spawn(self._fill_uplink_gaps())
+        self._spawn(self._limit_duration())
         self._push_complications_soon()
         if self._voicemail is not None and self._voicemails is not None and self.state == "ready":
             # Section 6.14: the call back connected, so the voicemail is used up.
@@ -591,7 +604,7 @@ class WireSession:
         """Ends the open agent turn without messages and stops the agent's output."""
         self.turns.open = False
         if self._worker:
-            self._tasks.append(asyncio.create_task(self._worker.queue_frame(InterruptionWorkerFrame())))
+            self._spawn(self._worker.queue_frame(InterruptionWorkerFrame()))
 
     async def _hand_over(self, request: protocol.ResumeRequest) -> bool:
         """This connection resumes another session; returns once that session lets the socket go."""
@@ -659,7 +672,7 @@ class WireSession:
             )
         logger.info(f"Session {self.session_id}: resumed ({self.metrics.resumes})")
         self._push_complications_soon()
-        self._tasks.append(asyncio.create_task(self._close_quietly(old)))
+        self._spawn(self._close_quietly(old))
         await released.wait()
         return True
 
@@ -788,7 +801,7 @@ class WireSession:
 
     def _push_complications_soon(self):
         if self._eluvix_client is not None and self._bearer_token and self._eluvix_principal is not None:
-            self._tasks.append(asyncio.create_task(self._push_complications()))
+            self._spawn(self._push_complications())
 
     async def _push_complications(self):
         from watchtalk_server.eluvix import complications_frame
@@ -811,7 +824,7 @@ class WireSession:
         if self.state != "ready" or self._eluvix_client is None or not self._bearer_token:
             await self._send([protocol.error("unexpected_message")])
             return
-        self._tasks.append(asyncio.create_task(self._decide_approval(approval_id, decision)))
+        self._spawn(self._decide_approval(approval_id, decision))
 
     async def _decide_approval(self, approval_id: str, decision: str):
         from watchtalk_server.eluvix import complications_frame
@@ -864,7 +877,7 @@ class WireSession:
         self.metrics.mark("voice_preview" if preview else "voice_set")
         # Not awaited here: a preview waits for the agent's turn to stop,
         # and the input transport must keep reading uplink audio meanwhile.
-        self._tasks.append(asyncio.create_task(self._apply_voice(voice, preview)))
+        self._spawn(self._apply_voice(voice, preview))
 
     async def _apply_voice(self, voice: str, preview: bool):
         async with self._voice_lock:

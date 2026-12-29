@@ -142,8 +142,14 @@ def add_chat(
     async def post_message(request: Request):
         if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
             return reply({"error": "Send the message as JSON."}, 415)
-        body = await request.body()
-        if len(body) > MAX_BODY_BYTES:
+        chunks, total = [], 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_BODY_BYTES:
+                break
+            chunks.append(chunk)
+        body = b"".join(chunks)
+        if total > MAX_BODY_BYTES:
             return reply({"error": "The message is too long."}, 413)
         try:
             form = json.loads(body)

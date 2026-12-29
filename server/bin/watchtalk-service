@@ -94,7 +94,11 @@ stage_release() {
   command -v gh >/dev/null || die "gh is required to download a release (https://cli.github.com)"
   new_stage
   say "Downloading $TAG_PREFIX$version from $REPO"
-  gh release download "$TAG_PREFIX$version" --repo "$REPO" --pattern "$name.tar.gz*" --dir "$STAGE_ROOT"
+  gh release download "$TAG_PREFIX$version" --repo "$REPO" --pattern "$name.tar.gz" --pattern "$name.tar.gz.sha256" --dir "$STAGE_ROOT"
+  # The checksum file must name exactly this tarball, not some other file
+  # whose digest happens to verify.
+  grep -Eq "^[0-9a-fA-F]{64}[[:space:]]+\*?$name\.tar\.gz$" "$STAGE_ROOT/$name.tar.gz.sha256" \
+    || die "$name.tar.gz.sha256 does not name $name.tar.gz"
   (cd "$STAGE_ROOT" && shasum -a 256 -c "$name.tar.gz.sha256") || die "$name.tar.gz does not match its sha256"
   tar -xzf "$STAGE_ROOT/$name.tar.gz" -C "$STAGE_ROOT"
   SOURCE="$STAGE_ROOT/$name"
