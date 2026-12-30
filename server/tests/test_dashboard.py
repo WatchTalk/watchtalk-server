@@ -80,7 +80,9 @@ def test_the_server_says_its_version_and_commit(tmp_path):
     about = {"version": "1.2.3", "commit": "86e7017"}
     client = TestClient(create_app(settings, about=about), base_url=BASE_URL)
     assert client.get(API + "/server").json() == about
-    assert client.get("/healthz").json() == {"status": "ok", **about}
+    # Remote (non-loopback) callers get no version/commit disclosure; the
+    # install script asks over loopback.
+    assert client.get("/healthz").json() == {"status": "ok"}
 
 
 @pytest.mark.parametrize(("method", "path"), list(product(METHODS, PATHS)))

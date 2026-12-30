@@ -47,8 +47,12 @@ ENVIRONMENTS = {
 }
 # APNs device tokens are 32 bytes today; accept up to 100 bytes of hex.
 TOKEN_PATTERN = re.compile(r"[0-9a-f]{64,200}")
-# Most devices kept; the newest registrations win.
+# Most devices kept per owner; the newest registrations win. The cap is
+# per owner so one tenant cannot evict another owner's devices, and the
+# owner/total caps bound the store under registration floods.
 MAX_DEVICES = 8
+MAX_OWNERS = 16
+MAX_TOTAL_DEVICES = MAX_DEVICES * MAX_OWNERS
 # Apple: refresh the provider token between 20 and 60 minutes.
 JWT_LIFETIME_SECONDS = 40 * 60
 # The Watch stops ringing after 30 s (SPEC section 4.7); an answer can
@@ -180,11 +184,19 @@ class DeviceStore:
     def devices(self) -> list[Device]:
         return sorted(self._devices.values(), key=lambda d: d.registered_at, reverse=True)
 
-    def register(self, token: str, environment: str, owner: str = "") -> None:
+    def register(self, token: str, environment: str, owner: str = "") -> bool:
+        owners = {d.owner for d in self._devices.values()}
+        if token not in self._devices and owner not in owners and len(owners) >= MAX_OWNERS:
+            logger.warning("Push device registration refused: owner cap reached")
+            return False
         self._devices[token] = Device(token, environment, owner=owner)
-        for stale in self.devices[MAX_DEVICES:]:
+        mine = [d for d in self.devices if d.owner == owner]
+        for stale in mine[MAX_DEVICES:]:
+            del self._devices[stale.token]
+        for stale in self.devices[MAX_TOTAL_DEVICES:]:
             del self._devices[stale.token]
         self._save()
+        return True
 
     def remove(self, token: str) -> None:
         if self._devices.pop(token, None) is not None:
@@ -288,10 +300,20 @@ class Ringer:
         self._token = ProviderToken(settings) if settings else None
         self._client = client
         self._clock = clock
+        # Owners whose devices may receive this server's (single-user)
+        # rings/alerts. None = unrestricted (direct construction in
+        # tests); create_app always sets the static-token owners, so a
+        # tenant-registered device never receives the owner's pushes.
+        self.allowed_owners: set[str] | None = None
         self._pending: dict[str, PendingRing] = {}
         # Voicemails being left, and the timers that sweep expired rings.
         self._tasks: set[asyncio.Task] = set()
         self._timers: set[asyncio.Task] = set()
+
+    def ringable(self, store: DeviceStore) -> list[Device]:
+        if self.allowed_owners is None:
+            return store.devices
+        return [d for d in store.devices if d.owner in self.allowed_owners]
 
     @property
     def configured(self) -> bool:
@@ -382,7 +404,7 @@ class Ringer:
         if self._client is None:
             self._client = httpx.AsyncClient(http2=True, timeout=10)
         delivered, failures = 0, []
-        for device in store.devices:
+        for device in self.ringable(store):
             url = f"{ENVIRONMENTS[device.environment]}/3/device/{device.token}"
             try:
                 response = await self._client.post(url, content=content, headers=headers)

@@ -298,3 +298,16 @@ async def test_fake_samples_are_cached_wavs():
     samples = VoiceSamples(load_profile("fake"))
     first = await samples.sample("high")
     assert first[:4] == b"RIFF" and await samples.sample("high") is first
+
+
+def test_client_key_ignores_spoofed_cloudflare_header_from_non_loopback():
+    assert client_key({"cf-connecting-ip": "203.0.113.7"}, "198.51.100.4") == "198.51.100.4"
+    assert client_key({"cf-connecting-ip": "not-an-ip"}, "127.0.0.1") == "127.0.0.1"
+
+
+def test_limiter_reserve_counts_parallel_attempts_immediately():
+    limiter = FailureLimiter(limit=2, window_seconds=60, clock=FakeClock())
+    assert limiter.reserve("a") and limiter.reserve("a")
+    assert not limiter.reserve("a")  # third parallel guess is refused
+    limiter.clear_one("a")  # one succeeded
+    assert limiter.reserve("a")

@@ -60,6 +60,22 @@ from watchtalk_server.warmup import CallPrimer, prime_agent, warm_up
 
 # MARK: - App
 
+MAX_SESSIONS = 16
+
+
+async def read_capped(request: Request, cap: int) -> bytes | None:
+    """Request body, or None past `cap` -- streamed, so an oversized body
+    is refused without first being read whole into memory."""
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > cap:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 
 def create_app(
     settings: Settings, tracer: Tracer | None = None, ringer: Ringer | None = None, runs: SessionRuns | None = None,
@@ -76,6 +92,10 @@ def create_app(
     if ringer is None:
         ringer = Ringer(settings.apns, DeviceStore(settings.push_store or DEFAULT_STORE))
     app.state.ringer = ringer
+    # Single-user rings/alerts go only to devices registered by a static
+    # token (plus legacy ownerless devices when no tenant system is on).
+    # Tenant-registered devices must never receive them. Set after the
+    # Eluvix client is known, below.
     # Phase 8: Brain-verified tenant tokens when a Brain is configured (or the
     # eluvix profile is selected, in which case sessions fail closed without one).
     if eluvix_client is None and (
@@ -94,6 +114,9 @@ def create_app(
         except FileNotFoundError as e:
             raise ConfigError(str(e)) from None
     app.state.eluvix = eluvix_client
+    ringer.allowed_owners = {owner_id(t) for t in settings.tokens} | (
+        {""} if eluvix_client is None else set()
+    )
     if eluvix_client is None:
         # A Watch whose bearer token was removed gets no more rings or voicemail alerts.
         # With Eluvix on, tenant owners are dynamic and unknown at startup, so
@@ -243,7 +266,7 @@ def create_app(
         return "ringing" if result.delivered else "not_delivered"
 
     def can_ring() -> bool:
-        return ringer.configured and bool(ringer.store.devices)
+        return ringer.configured and bool(ringer.ringable(ringer.store))
 
     add_chat(app, chat, store, DASHBOARD_HEADERS, ring_thread, can_ring)
     add_dashboard(app, store, reader, web_root, recordings, acknowledgments, about)
@@ -271,17 +294,32 @@ def create_app(
         if settings.tokens and authorized(headers.get("authorization"), settings.tokens):
             return None, None, raw
         if eluvix_client is not None and raw and raw.startswith("elx_brain_"):
+            # Reserve synchronously so parallel guesses count immediately,
+            # not only after each Brain round-trip completes.
+            if not limiter.reserve(client):
+                return (
+                    Response(status_code=429, headers={"Retry-After": "60"}),
+                    None,
+                    None,
+                )
             principal = await eluvix_client.verify_watch_token(raw)
             if principal is not None:
+                limiter.clear_one(client)
                 return None, principal, raw
+            logger.info(f"Rejected {what}: unknown tenant token")
+            return Response(status_code=401, headers={"WWW-Authenticate": "Bearer"}), None, None
         limiter.record_failure(client)
         logger.info(f"Rejected {what}: missing, malformed, or unknown bearer token")
         return Response(status_code=401, headers={"WWW-Authenticate": "Bearer"}), None, None
 
     @app.get("/healthz")
-    async def healthz():
-        # The install script waits for the version and commit it installed.
-        return {"status": "ok", **about}
+    async def healthz(request: Request):
+        # The install script (loopback) waits for the version and commit it
+        # installed; remote callers learn only that the server is up.
+        peer = request.client.host if request.client else None
+        if peer in ("127.0.0.1", "::1", "localhost"):
+            return {"status": "ok", **about}
+        return {"status": "ok"}
 
     # MARK: Eluvix pairing and complications (Phase 8)
 
@@ -300,8 +338,8 @@ def create_app(
             return Response(
                 status_code=429, headers={"Retry-After": str(max(math.ceil(retry_after), 1))}
             )
-        raw_body = await request.body()
-        if len(raw_body) > 8192:
+        raw_body = await read_capped(request, 8192)
+        if raw_body is None:
             return JSONResponse({"error": "invalid_pairing_request"}, status_code=413)
         try:
             payload = json.loads(raw_body) if raw_body.strip() else None
@@ -309,15 +347,14 @@ def create_app(
             payload = None
         if not isinstance(payload, dict) or not isinstance(payload.get("code"), str):
             return JSONResponse({"error": "invalid_pairing_request"}, status_code=400)
+        # Only operator-configured gateway URLs are handed to a pairing
+        # Watch; never a URL derived from the request Host/proto headers.
         fallback = settings.tailnet_ws_url or settings.tunnel_ws_url
-        if not fallback:
-            host = (request.headers.get("host") or "").strip()
-            if host and not any(c in host for c in " /\\"):
-                scheme = "wss" if request.headers.get("x-forwarded-proto") == "https" else "ws"
-                fallback = f"{scheme}://{host}/ws"
+        if not limiter.reserve(client):
+            return Response(status_code=429, headers={"Retry-After": "60"})
         status_code, body, headers = await eluvix_client.redeem_pair(payload, client, fallback)
-        if status_code in (401, 403):
-            limiter.record_failure(client)
+        if status_code not in (401, 403):
+            limiter.clear_one(client)
         return JSONResponse(body, status_code=status_code, headers=headers)
 
     @app.get("/complications")
@@ -425,8 +462,9 @@ def create_app(
         )
         if denied:
             return denied
+        raw_body = await read_capped(request, 4096)
         try:
-            body = await request.json()
+            body = json.loads(raw_body) if raw_body else None
         except ValueError:
             body = None
         token = body.get("token") if isinstance(body, dict) else None
@@ -446,8 +484,9 @@ def create_app(
         )
         if denied:
             return denied
+        raw_body = await read_capped(request, 4096)
         try:
-            body = await request.json()
+            body = json.loads(raw_body) if raw_body else None
         except ValueError:
             body = None
         token = body.get("token") if isinstance(body, dict) else None
@@ -471,7 +510,9 @@ def create_app(
             # Ringing is the single-user agent's; it would ring every tenant.
             return JSONResponse({"error": "forbidden"}, status_code=403)
         # Section 6.14: an optional reason, which the agent opens with, or leaves as a voicemail.
-        raw = await request.body()
+        raw = await read_capped(request, 8192)
+        if raw is None:
+            return JSONResponse({"error": "invalid_reason"}, status_code=413)
         reason = None
         if raw.strip():
             try:
@@ -612,6 +653,9 @@ def create_app(
             logger.info("Rejected upgrade: static token on the Eluvix profile")
             await websocket.send_denial_response(Response(status_code=403))
             return
+        if len(sessions) >= MAX_SESSIONS:
+            await websocket.send_denial_response(Response(status_code=503))
+            return
         await websocket.accept()
         primer.connected()
         session = WireSession(
@@ -651,8 +695,8 @@ def add_check_in_api(app: FastAPI, check_ins: CheckIns):
     async def put_check_ins(request: Request):
         if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
             return JSONResponse({"error": "Scheduled calls must be sent as JSON."}, status_code=415, headers=headers)
-        raw = await request.body()
-        if len(raw) > 64 * 1024:
+        raw = await read_capped(request, 64 * 1024)
+        if raw is None:
             return JSONResponse({"error": "The scheduled calls are too large."}, status_code=413, headers=headers)
         try:
             await asyncio.to_thread(check_ins.save, json.loads(raw))

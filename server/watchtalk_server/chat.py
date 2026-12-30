@@ -359,14 +359,15 @@ class Chat:
             raise ChatUnavailable
         if self.running is not None:
             raise ChatBusy
-        if thread_id is not None and thread_id in self.call_threads():
-            raise ThreadOnCall
-        if thread_id is not None and await asyncio.to_thread(self.store.thread, thread_id) is None:
-            raise ThreadNotFound
-        started_ms = self.now_ms()
-        # Claimed before the first await that writes, so a second message waits its turn.
+        # Claimed synchronously, before any await: two concurrent sends
+        # cannot both pass the busy check while one awaits the store.
         self.running = TurnRun(0, thread_id or 0)
         try:
+            if thread_id is not None and thread_id in self.call_threads():
+                raise ThreadOnCall
+            if thread_id is not None and await asyncio.to_thread(self.store.thread, thread_id) is None:
+                raise ThreadNotFound
+            started_ms = self.now_ms()
             if thread_id is None:
                 thread_id = await asyncio.to_thread(self.store.create_thread, "chat", started_ms)
             turn_id = await asyncio.to_thread(self.store.start_turn, thread_id, started_ms)

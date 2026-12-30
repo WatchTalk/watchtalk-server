@@ -481,3 +481,14 @@ async def test_no_ring_during_a_call(apns, tmp_path):
             assert response.status_code == 409
             assert response.json() == {"error": "busy"}
         assert fake.requests == []
+
+
+def test_device_cap_is_per_owner_so_a_tenant_cannot_evict_the_owner(tmp_path):
+    store = DeviceStore(tmp_path / "devices.json")
+    store.register(DEVICE, "production", owner_id("owner-token"))
+    for i in range(MAX_DEVICES + 4):
+        store.register(f"{i:02x}" * 32, "production", "eluvix:tenant-1")
+        time.sleep(0.001)
+    owners = {d.owner for d in store.devices}
+    assert owner_id("owner-token") in owners
+    assert sum(1 for d in store.devices if d.owner == "eluvix:tenant-1") == MAX_DEVICES

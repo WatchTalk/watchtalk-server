@@ -313,10 +313,20 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
     # credentials, so static tokens may be empty. Without one, fail closed
     # exactly as before.
     tokens = [] if eluvix_brain_url and not raw_tokens.strip() else parse_tokens(raw_tokens)
+    host = env.get("WATCHTALK_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    if host not in ("127.0.0.1", "::1", "localhost") and env.get(
+        "WATCHTALK_ALLOW_NON_LOOPBACK", ""
+    ).strip() != "1":
+        # CF-Connecting-IP trust and the dashboard guards assume a loopback
+        # bind behind a local proxy; a direct bind must be opted into.
+        raise ConfigError(
+            "WATCHTALK_HOST is not loopback; set WATCHTALK_ALLOW_NON_LOOPBACK=1 "
+            "only behind a proxy that strips client-supplied forwarding headers"
+        )
     return Settings(
         profile=profile,
         tokens=tokens,
-        host=env.get("WATCHTALK_HOST", "127.0.0.1"),
+        host=host,
         port=int(env.get("WATCHTALK_PORT", "8765")),
         log_level=env.get("WATCHTALK_LOG_LEVEL", "INFO").upper(),
         auth_failure_limit=positive_int(env, "WATCHTALK_AUTH_FAILURE_LIMIT", DEFAULT_AUTH_FAILURE_LIMIT),
