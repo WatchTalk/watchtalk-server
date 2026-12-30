@@ -63,6 +63,17 @@ model pulled into Ollama says so.
 - The release workflow pins its actions to commit SHAs.
 - Changing the HealthSync URL in Settings needs the token entered again, so a
   saved token is never sent to a new address.
+- Wave 4.1 audit hardening: rings and voicemail alerts go only to the owning
+  static-token Watch (tenant devices no longer receive single-user rings or
+  alerts), with per-owner and total push-device caps; pairing/Brain guess
+  limiting counts parallel attempts immediately; request bodies are
+  stream-capped; `CF-Connecting-IP` is trusted only from a loopback peer and
+  a non-loopback bind now needs `WATCHTALK_ALLOW_NON_LOOPBACK=1` in `.env`;
+  sessions and per-session background tasks are capped (over-cap sessions
+  get 503); the installer checksum must name the exact tarball; `/healthz`
+  shows version/commit only to loopback callers; and pairing no longer
+  derives a fallback URL from the `Host` header (configure the tailnet or
+  tunnel URL instead).
 
 ## [0.6.0] - 2026-12-07
 
