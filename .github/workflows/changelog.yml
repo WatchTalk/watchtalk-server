@@ -1,5 +1,6 @@
 # Pull requests that change what a scope ships add a line under its
-# ## [Unreleased]; the label no-changelog skips the check. Docs and tests need
+# ## [Unreleased]; the label no-changelog skips the check, and Dependabot
+# PRs are exempt (dependency bumps need no entry). Docs and tests need
 # none (scripts/release.py, `owner`). See docs/RELEASING.md.
 name: Changelog
 
@@ -24,7 +25,7 @@ jobs:
         run: python3 -m unittest discover -s scripts -p 'test_*.py'
 
   changelog:
-    if: ${{ !contains(github.event.pull_request.labels.*.name, 'no-changelog') }}
+    if: ${{ github.event.pull_request.user.login != 'dependabot[bot]' && !contains(github.event.pull_request.labels.*.name, 'no-changelog') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

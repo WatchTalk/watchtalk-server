@@ -16,8 +16,8 @@ The server is released the same way as the
 - Versions follow [SemVer](https://semver.org/spec/v2.0.0.html); changelogs
   follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). A pull
   request that changes what a scope ships adds a line under its
-  `## [Unreleased]` (`changelog.yml`; docs and tests need none; the label
-  `no-changelog` skips it).
+  `## [Unreleased]` (`changelog.yml`; docs and tests need none; Dependabot PRs are
+  exempt; the label `no-changelog` skips it).
 - `python3 scripts/release.py status` shows the scope's version, tag,
   unreleased entries and code commits since the last tag.
 - `python3 scripts/release.py prepare <scope> <patch|minor|major|X.Y.Z>`
